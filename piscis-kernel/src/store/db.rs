@@ -569,12 +569,22 @@ pub struct Memory {
     /// sorting.
     #[serde(default)]
     pub last_seen_at: Option<DateTime<Utc>>,
+    /// Step9 (P2): memory tier in the context→daily→core distillation
+    /// ladder. `context` = fresh working memory, `daily` = promoted by
+    /// the distiller (recurring / high-confidence), `core` = durable
+    /// long-lived knowledge. Defaults to `context` for legacy rows.
+    #[serde(default = "default_memory_tier")]
+    pub tier: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
 fn default_memory_kind() -> String {
     "fact".to_string()
+}
+
+fn default_memory_tier() -> String {
+    "context".to_string()
 }
 
 /// #34: build a broadened FTS5 query from a natural-language search string.
@@ -651,6 +661,8 @@ pub struct MemorySaveExtras {
     pub kind: Option<String>,
     pub evidence_session_id: Option<String>,
     pub evidence_tool_use_id: Option<String>,
+    /// Step9: explicit tier (`context` | `daily` | `core`). `None` = `context`.
+    pub tier: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1588,9 +1600,17 @@ impl Database {
             "UPDATE memories SET last_seen_at = updated_at WHERE last_seen_at IS NULL",
             [],
         );
+        // Step9 (P2): memory tier column for the context→daily→core
+        // distillation ladder. Idempotent like the migrations above; the
+        // constant default backfills legacy rows to `context`.
+        let _ = self.conn.execute(
+            "ALTER TABLE memories ADD COLUMN tier TEXT NOT NULL DEFAULT 'context'",
+            [],
+        );
         let _ = self.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_memories_kind ON memories(owner_id, kind);\
-             CREATE INDEX IF NOT EXISTS idx_memories_evidence_session ON memories(evidence_session_id);"
+             CREATE INDEX IF NOT EXISTS idx_memories_evidence_session ON memories(evidence_session_id);\
+             CREATE INDEX IF NOT EXISTS idx_memories_tier ON memories(tier, last_seen_at);"
         );
 
         // One-time deduplication: remove duplicate messages caused by a previous bug where
@@ -2607,7 +2627,7 @@ impl Database {
 
     pub fn list_memories(&self) -> Result<Vec<Memory>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, content, category, confidence, source_session_id, owner_id, scope_type, scope_id, project_scope_id, created_at, updated_at, kind, evidence_session_id, evidence_tool_use_id, last_seen_at \
+            "SELECT id, content, category, confidence, source_session_id, owner_id, scope_type, scope_id, project_scope_id, created_at, updated_at, kind, evidence_session_id, evidence_tool_use_id, last_seen_at, tier \
              FROM memories ORDER BY confidence DESC, updated_at DESC"
         )?;
         let rows = stmt.query_map([], Self::map_memory)?;
@@ -2618,7 +2638,7 @@ impl Database {
     /// List memories filtered by owner_id.
     pub fn list_memories_for_owner(&self, owner_id: &str) -> Result<Vec<Memory>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, content, category, confidence, source_session_id, owner_id, scope_type, scope_id, project_scope_id, created_at, updated_at, kind, evidence_session_id, evidence_tool_use_id, last_seen_at \
+            "SELECT id, content, category, confidence, source_session_id, owner_id, scope_type, scope_id, project_scope_id, created_at, updated_at, kind, evidence_session_id, evidence_tool_use_id, last_seen_at, tier \
              FROM memories WHERE owner_id = ?1 ORDER BY confidence DESC, updated_at DESC"
         )?;
         let rows = stmt.query_map(params![owner_id], Self::map_memory)?;
@@ -2662,6 +2682,12 @@ impl Database {
                 .ok()
                 .flatten()
                 .and_then(|s| s.parse::<DateTime<Utc>>().ok()),
+            // Fetched by column name so it works for both the wide list
+            // projections (tier last) and the narrow FTS/scoped ones; rows
+            // from queries that predate the column fall back to `context`.
+            tier: r
+                .get::<_, String>("tier")
+                .unwrap_or_else(|_| "context".to_string()),
         })
     }
 
@@ -2724,6 +2750,7 @@ impl Database {
         extras: MemorySaveExtras,
     ) -> Result<Memory> {
         let kind = extras.kind.unwrap_or_else(|| "fact".to_string());
+        let tier = extras.tier.unwrap_or_else(|| "context".to_string());
         if let Some(existing) = self.find_similar_memory(content, category, owner_id)? {
             let now = Utc::now();
             let now_str = now.to_rfc3339();
@@ -2733,17 +2760,24 @@ impl Database {
             let bumped = (existing.confidence + 0.1).min(1.0);
             let new_confidence = bumped.max(confidence);
             let content_changed = existing.content != content;
+            // Tier merge: keep the higher of the two so a promotion is
+            // never silently downgraded by a re-observation.
+            let merged_tier = if tier == "core" || (tier == "daily" && existing.tier != "core") {
+                tier.clone()
+            } else {
+                existing.tier.clone()
+            };
             // Always refresh last_seen_at; refresh updated_at only when
             // the canonical content actually changes.
             if content_changed {
                 self.conn.execute(
-                    "UPDATE memories SET content = ?1, confidence = ?2, updated_at = ?3, last_seen_at = ?3 WHERE id = ?4",
-                    params![content, new_confidence, now_str, existing.id],
+                    "UPDATE memories SET content = ?1, confidence = ?2, updated_at = ?3, last_seen_at = ?3, tier = ?4 WHERE id = ?5",
+                    params![content, new_confidence, now_str, merged_tier, existing.id],
                 )?;
             } else {
                 self.conn.execute(
-                    "UPDATE memories SET confidence = ?1, last_seen_at = ?2 WHERE id = ?3",
-                    params![new_confidence, now_str, existing.id],
+                    "UPDATE memories SET confidence = ?1, last_seen_at = ?2, tier = ?3 WHERE id = ?4",
+                    params![new_confidence, now_str, merged_tier, existing.id],
                 )?;
             }
             tracing::info!(
@@ -2767,6 +2801,9 @@ impl Database {
                 evidence_session_id: existing.evidence_session_id,
                 evidence_tool_use_id: existing.evidence_tool_use_id,
                 last_seen_at: Some(now),
+                // Re-observation keeps the higher of the two tiers so a
+                // distillation promotion is never silently downgraded.
+                tier: merged_tier,
                 created_at: existing.created_at,
                 updated_at: if content_changed {
                     now
@@ -2780,8 +2817,8 @@ impl Database {
         let now = Utc::now();
         let now_str = now.to_rfc3339();
         self.conn.execute(
-            "INSERT INTO memories (id, content, category, confidence, source_session_id, owner_id, scope_type, scope_id, project_scope_id, kind, evidence_session_id, evidence_tool_use_id, last_seen_at, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?13)",
+            "INSERT INTO memories (id, content, category, confidence, source_session_id, owner_id, scope_type, scope_id, project_scope_id, kind, evidence_session_id, evidence_tool_use_id, tier, last_seen_at, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14, ?14)",
             params![
                 id,
                 content,
@@ -2795,6 +2832,7 @@ impl Database {
                 kind,
                 extras.evidence_session_id.as_deref(),
                 extras.evidence_tool_use_id.as_deref(),
+                tier,
                 now_str,
             ],
         )?;
@@ -2813,9 +2851,34 @@ impl Database {
             evidence_session_id: extras.evidence_session_id,
             evidence_tool_use_id: extras.evidence_tool_use_id,
             last_seen_at: Some(now),
+            tier,
             created_at: now,
             updated_at: now,
         })
+    }
+
+    /// Step9 (P2): list memories in a given distillation tier
+    /// (`context` | `daily` | `core`), oldest re-observation first so the
+    /// distiller processes the ripest rows first.
+    pub fn list_memories_by_tier(&self, tier: &str) -> Result<Vec<Memory>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, content, category, confidence, source_session_id, owner_id, scope_type, scope_id, project_scope_id, created_at, updated_at, kind, evidence_session_id, evidence_tool_use_id, last_seen_at, tier \
+             FROM memories WHERE tier = ?1 \
+             ORDER BY COALESCE(last_seen_at, updated_at) ASC",
+        )?;
+        let rows = stmt.query_map(params![tier], Self::map_memory)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// Step9 (P2): move a memory to another tier (distillation promotion).
+    /// Returns true when a row actually changed.
+    pub fn set_memory_tier(&self, id: &str, tier: &str) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE memories SET tier = ?1 WHERE id = ?2 AND tier <> ?1",
+            params![tier, id],
+        )?;
+        Ok(changed > 0)
     }
 
     /// Find a memory in the same category+owner that has high content overlap with the given text.
@@ -2827,7 +2890,7 @@ impl Database {
         owner_id: &str,
     ) -> Result<Option<Memory>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, content, category, confidence, source_session_id, owner_id, scope_type, scope_id, project_scope_id, created_at, updated_at \
+            "SELECT id, content, category, confidence, source_session_id, owner_id, scope_type, scope_id, project_scope_id, created_at, updated_at, kind, evidence_session_id, evidence_tool_use_id, last_seen_at, tier \
              FROM memories WHERE category = ?1 AND owner_id = ?2 ORDER BY updated_at DESC LIMIT 50"
         )?;
         let rows = stmt.query_map(params![category, owner_id], Self::map_memory)?;
@@ -2883,7 +2946,7 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT id, content, category, confidence, source_session_id, \
              owner_id, scope_type, scope_id, project_scope_id, created_at, updated_at, embedding, \
-             kind, evidence_session_id, evidence_tool_use_id, last_seen_at \
+             kind, evidence_session_id, evidence_tool_use_id, last_seen_at, tier \
              FROM memories WHERE embedding IS NOT NULL",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -2924,6 +2987,9 @@ impl Database {
                         .ok()
                         .flatten()
                         .and_then(|s| s.parse::<DateTime<Utc>>().ok()),
+                    tier: r
+                        .get::<_, String>("tier")
+                        .unwrap_or_else(|_| "context".to_string()),
                 },
                 embedding_bytes,
             ))
@@ -3552,7 +3618,7 @@ impl Database {
     pub fn search_memories_fts(&self, query: &str, limit: i64) -> Result<Vec<Memory>> {
         let mut stmt = self.conn.prepare(
             "SELECT m.id, m.content, m.category, m.confidence, m.source_session_id, \
-             m.owner_id, m.scope_type, m.scope_id, m.project_scope_id, m.created_at, m.updated_at \
+             m.owner_id, m.scope_type, m.scope_id, m.project_scope_id, m.created_at, m.updated_at, m.tier \
              FROM memories m \
              JOIN memories_fts f ON m.rowid = f.rowid \
              WHERE memories_fts MATCH ?1 \
@@ -3613,7 +3679,7 @@ impl Database {
         if let Some(psid) = pool_session_id {
             let mut stmt = self.conn.prepare(
                 "SELECT m.id, m.content, m.category, m.confidence, m.source_session_id, \
-                 m.owner_id, m.scope_type, m.scope_id, m.project_scope_id, m.created_at, m.updated_at \
+                 m.owner_id, m.scope_type, m.scope_id, m.project_scope_id, m.created_at, m.updated_at, m.tier \
                  FROM memories m \
                  JOIN memories_fts f ON m.rowid = f.rowid \
                  WHERE memories_fts MATCH ?1 AND m.owner_id = ?2 AND m.scope_type = 'private' \
@@ -3631,7 +3697,7 @@ impl Database {
             if remaining > 0 {
                 let mut stmt = self.conn.prepare(
                     "SELECT m.id, m.content, m.category, m.confidence, m.source_session_id, \
-                     m.owner_id, m.scope_type, m.scope_id, m.project_scope_id, m.created_at, m.updated_at \
+                     m.owner_id, m.scope_type, m.scope_id, m.project_scope_id, m.created_at, m.updated_at, m.tier \
                      FROM memories m \
                      JOIN memories_fts f ON m.rowid = f.rowid \
                      WHERE memories_fts MATCH ?1 AND m.owner_id = ?2 AND m.scope_type = 'private' \
@@ -3655,7 +3721,7 @@ impl Database {
             if remaining > 0 {
                 let mut stmt = self.conn.prepare(
                     "SELECT m.id, m.content, m.category, m.confidence, m.source_session_id, \
-                     m.owner_id, m.scope_type, m.scope_id, m.project_scope_id, m.created_at, m.updated_at \
+                     m.owner_id, m.scope_type, m.scope_id, m.project_scope_id, m.created_at, m.updated_at, m.tier \
                      FROM memories m \
                      JOIN memories_fts f ON m.rowid = f.rowid \
                      WHERE memories_fts MATCH ?1 AND m.scope_type = 'project' AND m.scope_id = ?2 \
@@ -3678,7 +3744,7 @@ impl Database {
             if remaining > 0 {
                 let mut stmt = self.conn.prepare(
                     "SELECT m.id, m.content, m.category, m.confidence, m.source_session_id, \
-                     m.owner_id, m.scope_type, m.scope_id, m.project_scope_id, m.created_at, m.updated_at \
+                     m.owner_id, m.scope_type, m.scope_id, m.project_scope_id, m.created_at, m.updated_at, m.tier \
                      FROM memories m \
                      JOIN memories_fts f ON m.rowid = f.rowid \
                      WHERE memories_fts MATCH ?1 AND m.scope_type = 'global' \
@@ -6977,6 +7043,89 @@ mod tests {
             .search_memories_scoped("kubernetes helm chart", "owner-a", None, 20)
             .unwrap();
         assert!(none.is_empty(), "unrelated query must not match");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Step9 (P2): tier column round-trip — default `context`, explicit
+    /// save tier, promotion via `set_memory_tier`, and tier listing.
+    #[test]
+    fn memory_tier_defaults_promotes_and_lists() {
+        use crate::store::db::MemorySaveExtras;
+        let dir = std::env::temp_dir().join(format!("piscis-memtier-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir.join("piscis.db")).unwrap();
+
+        // Legacy save path defaults to `context`.
+        let m1 = db
+            .save_memory(
+                "workspace root is D:/projects",
+                "project",
+                0.8,
+                None,
+                "piscis",
+                "private",
+                "piscis",
+                None,
+            )
+            .unwrap();
+        assert_eq!(m1.tier, "context");
+
+        // Explicit tier through the structured path.
+        let m2 = db
+            .save_memory_structured(
+                "release process requires a green CI run",
+                "project",
+                0.95,
+                None,
+                "piscis",
+                "private",
+                "piscis",
+                None,
+                MemorySaveExtras {
+                    tier: Some("daily".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(m2.tier, "daily");
+
+        // Re-observation of a promoted memory must not demote it.
+        let again = db
+            .save_memory_structured(
+                "release process requires a green CI run",
+                "project",
+                0.9,
+                None,
+                "piscis",
+                "private",
+                "piscis",
+                None,
+                MemorySaveExtras {
+                    tier: Some("context".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(again.tier, "daily", "dedup path must keep the higher tier");
+
+        // Promote to core and verify listing.
+        assert!(db.set_memory_tier(&m1.id, "core").unwrap());
+        assert!(
+            !db.set_memory_tier(&m1.id, "core").unwrap(),
+            "no-op when unchanged"
+        );
+        let cores = db.list_memories_by_tier("core").unwrap();
+        assert_eq!(cores.len(), 1);
+        assert_eq!(cores[0].id, m1.id);
+        let dailies = db.list_memories_by_tier("daily").unwrap();
+        assert_eq!(dailies.len(), 1);
+
+        // Scoped search still returns the tier.
+        let hits = db
+            .search_memories_scoped("release process", "piscis", None, 10)
+            .unwrap();
+        assert_eq!(hits[0].tier, "daily");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
