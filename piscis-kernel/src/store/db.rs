@@ -4671,8 +4671,11 @@ impl Database {
 
     pub fn resume_koi_todo(&self, id: &str, claimed_by: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
+        // D4.4: reset retry_count on manual resume so the todo regains its
+        // full auto-retry budget instead of permanently exhausting it after
+        // a few human interventions.
         self.conn.execute(
-            "UPDATE koi_todos SET status = 'in_progress', claimed_by = ?2, claimed_at = ?3, blocked_reason = NULL, updated_at = ?3 WHERE id = ?1",
+            "UPDATE koi_todos SET status = 'in_progress', claimed_by = ?2, claimed_at = ?3, blocked_reason = NULL, retry_count = 0, next_retry_at = NULL, updated_at = ?3 WHERE id = ?1",
             params![id, claimed_by, now],
         )?;
         Ok(())
@@ -5693,6 +5696,7 @@ impl Database {
     }
 
     /// Reset Koi that have been "busy" longer than max_age_secs — for runtime watchdog.
+    /// D4.1: normalize RFC3339 `updated_at` before comparing (see recover_stale_in_progress_todos).
     pub fn recover_stale_busy_kois(&self, max_age_secs: i64) -> Result<u32> {
         let count = if max_age_secs <= 0 {
             self.conn.execute(
@@ -5701,7 +5705,7 @@ impl Database {
             )?
         } else {
             self.conn.execute(
-                "UPDATE kois SET status = 'idle', updated_at = datetime('now') WHERE status = 'busy' AND updated_at < datetime('now', ?)",
+                "UPDATE kois SET status = 'idle', updated_at = datetime('now') WHERE status = 'busy' AND replace(substr(updated_at,1,19),'T',' ') < datetime('now', ?)",
                 rusqlite::params![format!("-{} seconds", max_age_secs)],
             )?
         };
@@ -5709,6 +5713,12 @@ impl Database {
     }
 
     /// Reset "in_progress" todos older than max_age_secs — for runtime watchdog.
+    ///
+    /// D4.1: `updated_at` is written as RFC3339 (`...T...+00:00`) by claim /
+    /// update paths, but `datetime('now')` produces `YYYY-MM-DD HH:MM:SS`.
+    /// A raw string comparison is unreliable ('T' > ' '), so normalize both
+    /// sides with `replace(updated_at,'T',' ')` before comparing. This keeps
+    /// the threshold meaningful regardless of which writer touched the row.
     pub fn recover_stale_in_progress_todos(&self, max_age_secs: i64) -> Result<u32> {
         let count = if max_age_secs <= 0 {
             self.conn.execute(
@@ -5717,13 +5727,14 @@ impl Database {
             )?
         } else {
             self.conn.execute(
-                "UPDATE koi_todos SET status = 'todo', claimed_by = NULL, claimed_at = NULL, updated_at = datetime('now') WHERE status = 'in_progress' AND updated_at < datetime('now', ?)",
+                "UPDATE koi_todos SET status = 'todo', claimed_by = NULL, claimed_at = NULL, updated_at = datetime('now') WHERE status = 'in_progress' AND replace(substr(updated_at,1,19),'T',' ') < datetime('now', ?)",
                 rusqlite::params![format!("-{} seconds", max_age_secs)],
             )?
         };
         Ok(count as u32)
     }
 
+    /// D4.1: normalize RFC3339 `updated_at` before comparing (see recover_stale_in_progress_todos).
     pub fn recover_stale_running_sessions(&self, max_age_secs: i64) -> Result<u32> {
         let count = if max_age_secs <= 0 {
             self.conn.execute(
@@ -5732,7 +5743,7 @@ impl Database {
             )?
         } else {
             self.conn.execute(
-                "UPDATE sessions SET status = 'idle', updated_at = datetime('now') WHERE status = 'running' AND updated_at < datetime('now', ?)",
+                "UPDATE sessions SET status = 'idle', updated_at = datetime('now') WHERE status = 'running' AND replace(substr(updated_at,1,19),'T',' ') < datetime('now', ?)",
                 rusqlite::params![format!("-{} seconds", max_age_secs)],
             )?
         };

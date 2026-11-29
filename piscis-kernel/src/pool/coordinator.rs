@@ -325,7 +325,10 @@ async fn execute_todo_turn_inner(
         ),
     };
 
-    let result_msg_id = record_turn_outcome(
+    // D4.5: cleanup must run even when record_turn_outcome fails, otherwise a
+    // stale worktree keeps holding the koi/* branch and blocks future checkout
+    // / merge. Capture the result, always clean up, then propagate the error.
+    let outcome_result = record_turn_outcome(
         store,
         sink.as_ref(),
         canonical_pool_id.as_deref(),
@@ -336,13 +339,15 @@ async fn execute_todo_turn_inner(
         &raw_reply,
         cfg.max_auto_retries,
     )
-    .await?;
+    .await;
 
     if cfg.use_worktrees {
         if let Some(wt) = workspace.as_ref() {
             git::cleanup_worktree(wt, &koi.name, &task);
         }
     }
+
+    let result_msg_id = outcome_result?;
 
     Ok(KoiExecResult {
         success,
@@ -1400,6 +1405,31 @@ pub async fn activate_pending_todos(
     let mut activated = 0u32;
     for todo in pending {
         if !piscis_core::integration::is_todo_dependency_satisfied(todo, &todos) {
+            // D1.2: a depends_on hint that resolves to no existing todo is a
+            // permanent dead-end, not a transient wait. Surface it as blocked
+            // with a reason instead of silently skipping forever.
+            let unresolved = todo
+                .depends_on
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|hint| {
+                    piscis_core::integration::resolve_todo_dependency(hint, &todos).is_none()
+                });
+            if unresolved {
+                let tid = todo.id.clone();
+                let reason = format!(
+                    "depends_on '{}' does not match any todo; fix or clear the dependency",
+                    todo.depends_on.as_deref().unwrap_or("")
+                );
+                let _ = store
+                    .write(move |db| db.block_koi_todo(&tid, &reason))
+                    .await;
+                tracing::warn!(
+                    target: "pool::coordinator",
+                    "todo {} blocked: unresolved dependency", todo.id
+                );
+            }
             continue;
         }
         let owner_id = todo.owner_id.clone();

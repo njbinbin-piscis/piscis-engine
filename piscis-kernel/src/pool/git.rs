@@ -167,13 +167,25 @@ pub async fn merge_koi_branches(
         return Ok(Vec::new());
     }
 
+    // D3.2: never merge on an unknown branch. If both main and master
+    // checkouts fail (dirty tree / neither exists), abort instead of
+    // silently merging into whatever HEAD happens to be — that produced
+    // false-positive `Merged` outcomes.
     let checkout_main = run_git(dir, &["checkout", "main"], cancel.clone()).await;
     let cancelled = cancel
         .as_ref()
         .map(|f| f.load(Ordering::Relaxed))
         .unwrap_or(false);
-    if checkout_main.is_err() && !cancelled {
-        let _ = run_git(dir, &["checkout", "master"], cancel.clone()).await;
+    if cancelled {
+        anyhow::bail!("Operation cancelled by user");
+    }
+    if checkout_main.is_err() {
+        let checkout_master = run_git(dir, &["checkout", "master"], cancel.clone()).await;
+        if checkout_master.is_err() {
+            anyhow::bail!(
+                "Cannot checkout main or master before merging (dirty working tree or missing base branch); aborting to avoid merging into an unknown branch"
+            );
+        }
     }
 
     let mut results = Vec::new();
