@@ -256,6 +256,12 @@ async fn execute_todo_turn_inner(
 
     let mut workspace =
         maybe_setup_worktree(store, cfg, canonical_pool_id.as_deref(), &koi, &todo).await;
+    // Only a workspace that came back from `maybe_setup_worktree` is a linked
+    // worktree we own. The project-dir fallback below must never be treated
+    // as one: cleanup would auto-commit the main repository's uncommitted
+    // changes and run `git worktree remove` against it (the historical
+    // `pool::git ... fatal: not a git repository` warnings).
+    let owns_worktree = workspace.is_some();
     // When worktrees are disabled or git worktree setup fails (e.g. no
     // `.git` yet), run inside the pool's project directory instead of
     // leaving workspace unset — the desktop runtime would otherwise fall
@@ -341,7 +347,7 @@ async fn execute_todo_turn_inner(
     )
     .await;
 
-    if cfg.use_worktrees {
+    if cfg.use_worktrees && owns_worktree {
         if let Some(wt) = workspace.as_ref() {
             git::cleanup_worktree(wt, &koi.name, &task);
         }

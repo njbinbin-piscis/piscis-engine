@@ -6,7 +6,7 @@
 //! ticks every 100 ms while the subprocess runs.
 
 use crate::proc::{std_command, tokio_command};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -300,6 +300,28 @@ pub fn cleanup_worktree(worktree_path: &Path, koi_name: &str, task: &str) {
         return;
     }
 
+    // A linked worktree carries a `.git` *file* pointing back at the owning
+    // repository. Anything else — a main working tree (`.git` is a
+    // directory) or a plain non-repo fallback dir — must never be
+    // auto-committed or removed here: the coordinator falls back to the
+    // pool's project directory when worktree setup fails, and treating that
+    // as a worktree would commit the user's uncommitted changes and try to
+    // `worktree remove` the main repository.
+    let git_link = worktree_path.join(".git");
+    if !git_link.is_file() {
+        tracing::warn!(
+            target: "pool::git",
+            path = %worktree_path.display(),
+            "cleanup_worktree skipped: not a linked worktree (.git {})",
+            if git_link.is_dir() {
+                "is a directory (main working tree)"
+            } else {
+                "does not exist (not a git repository)"
+            }
+        );
+        return;
+    }
+
     let task_preview: String = if task.chars().count() > 72 {
         task.chars().take(72).collect()
     } else {
@@ -315,7 +337,13 @@ pub fn cleanup_worktree(worktree_path: &Path, koi_name: &str, task: &str) {
         .current_dir(worktree_path)
         .output();
 
+    // `git worktree remove` needs a repository context. The usual layout
+    // (`<project>/../.koi-worktrees/<name>`) has a NON-repo parent, so running
+    // it from there always failed with `fatal: not a git repository` and
+    // stale worktrees piled up. Resolve the owning repository from the
+    // worktree's `.git` file instead and run the removal from there.
     let parent = worktree_path.parent().unwrap_or(worktree_path);
+    let remove_cwd = worktree_owner_repo(worktree_path).unwrap_or_else(|| parent.to_path_buf());
     let mut remove = std_git_command();
     let output = remove
         .args([
@@ -324,7 +352,7 @@ pub fn cleanup_worktree(worktree_path: &Path, koi_name: &str, task: &str) {
             &worktree_path.to_string_lossy(),
             "--force",
         ])
-        .current_dir(parent)
+        .current_dir(&remove_cwd)
         .output();
     match output {
         Ok(o) if o.status.success() => {
@@ -342,6 +370,20 @@ pub fn cleanup_worktree(worktree_path: &Path, koi_name: &str, task: &str) {
             tracing::warn!(target: "pool::git", "git worktree remove command failed: {e}");
         }
     }
+}
+
+/// Resolve the main repository that owns a linked worktree by parsing its
+/// `.git` file (`gitdir: <main>/.git/worktrees/<name>`). Returns `None` when
+/// the path is not a linked worktree (caller falls back to the parent dir).
+fn worktree_owner_repo(worktree_path: &Path) -> Option<PathBuf> {
+    let gitfile = std::fs::read_to_string(worktree_path.join(".git")).ok()?;
+    let gitdir = gitfile.trim().strip_prefix("gitdir:")?.trim();
+    let gitdir = Path::new(gitdir);
+    // <main>/.git/worktrees/<name> → <main>
+    let worktrees_dir = gitdir.parent()?; // <main>/.git/worktrees
+    let git_dir = worktrees_dir.parent()?; // <main>/.git
+    let repo = git_dir.parent()?; // <main>
+    Some(repo.to_path_buf())
 }
 
 async fn list_koi_branches(
@@ -371,7 +413,48 @@ fn normalize_branch_list_line(line: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_branch_list_line;
+    use super::{cleanup_worktree, normalize_branch_list_line};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    fn run(dir: &Path, args: &[&str]) -> std::process::Output {
+        Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("spawn git")
+    }
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("piscis-wt-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn git_init_commit(dir: &Path) {
+        assert!(run(dir, &["init"]).status.success(), "git init");
+        assert!(run(dir, &["config", "user.email", "test@piscis.local"])
+            .status
+            .success());
+        assert!(run(dir, &["config", "user.name", "piscis-test"])
+            .status
+            .success());
+        std::fs::write(dir.join("tracked.txt"), "v1").unwrap();
+        assert!(run(dir, &["add", "-A"]).status.success());
+        assert!(run(dir, &["commit", "-m", "init"]).status.success());
+    }
+
+    fn head_count(dir: &Path) -> String {
+        String::from_utf8(run(dir, &["rev-list", "--count", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string()
+    }
 
     #[test]
     fn normalizes_current_and_linked_worktree_branch_markers() {
@@ -387,5 +470,90 @@ mod tests {
             normalize_branch_list_line("  koi/Architect-12345678"),
             "koi/Architect-12345678"
         );
+    }
+
+    /// Regression (engine root cause behind the test1 "three-branch" blockage):
+    /// when worktree setup fails the coordinator falls back to the pool's
+    /// project directory — cleanup must NEVER auto-commit the user's dirty
+    /// main working tree or try to remove it.
+    #[test]
+    fn cleanup_worktree_never_touches_main_working_tree() {
+        let main = scratch_dir("main-tree");
+        git_init_commit(&main);
+        std::fs::write(main.join("tracked.txt"), "user-uncommitted").unwrap();
+        let commits_before = head_count(&main);
+
+        cleanup_worktree(&main, "AI工程师", "some task");
+
+        assert!(main.exists(), "main working tree must survive cleanup");
+        assert_eq!(
+            head_count(&main),
+            commits_before,
+            "cleanup must not auto-commit the main working tree"
+        );
+        assert_eq!(
+            std::fs::read_to_string(main.join("tracked.txt")).unwrap(),
+            "user-uncommitted",
+            "cleanup must not touch uncommitted user changes"
+        );
+        let _ = std::fs::remove_dir_all(&main);
+    }
+
+    /// A plain non-repo fallback dir (the historical "no .git yet" case that
+    /// produced `fatal: not a git repository` at the worktree-remove step)
+    /// must be a silent no-op.
+    #[test]
+    fn cleanup_worktree_is_noop_on_non_repo_dir() {
+        let dir = scratch_dir("non-repo");
+        std::fs::write(dir.join("plain.txt"), "data").unwrap();
+
+        cleanup_worktree(&dir, "AI工程师", "some task");
+
+        assert!(dir.exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("plain.txt")).unwrap(),
+            "data"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The happy path: a real linked worktree gets committed + removed while
+    /// the owning repository and the koi branch stay intact.
+    #[test]
+    fn cleanup_worktree_removes_linked_worktree_only() {
+        let base = scratch_dir("linked");
+        let main = base.join("main-repo");
+        std::fs::create_dir_all(&main).unwrap();
+        git_init_commit(&main);
+        let wt = base.join("wt");
+        assert!(
+            run(
+                &main,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "koi/test-branch",
+                    wt.to_str().unwrap()
+                ]
+            )
+            .status
+            .success(),
+            "git worktree add"
+        );
+        std::fs::write(wt.join("wt.txt"), "work").unwrap();
+
+        cleanup_worktree(&wt, "AI工程师", "some task");
+
+        assert!(!wt.exists(), "linked worktree must be removed");
+        assert!(main.exists(), "main repo must survive");
+        assert_eq!(head_count(&main), "1", "main history untouched");
+        assert!(
+            run(&main, &["rev-parse", "--verify", "koi/test-branch"])
+                .status
+                .success(),
+            "the koi branch survives worktree removal"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
