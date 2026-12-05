@@ -103,3 +103,7 @@ other hosts have NOT been compiled against the change. Their owners must run the
 ## Status of step 2 (attempt ledger)
 
 Implemented in v0.8.87: see the 0.8.87 entry in CHANGELOG.md for the table, the `attempt_id` check, the circuit breaker, `ask` and the stale-base guard. Hosts opt in to `ask` with `builtin_tool_enabled["pool_org_ask"]`; everything else is on by default and only adds rows and prompt lines.
+
+## Status of step 3 (setup, hooks, branch list)
+
+Implemented in v0.8.88: see the 0.8.88 entry in CHANGELOG.md. Hosts opt in by installing a WorktreeHooks implementation; the engine itself never executes scripts.
