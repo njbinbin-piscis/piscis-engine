@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.8.81] - 2026-12-06
+
+### Fixed
+
+- **A todo's second turn no longer fails to get an isolated workspace.** `setup_worktree` reuses the todo's branch and any worktree already registered for it, instead of failing on `git worktree add -b` for an existing branch.
+- **Worktree removal works.** Git was run from the (non-repo) worktree root, so cleanup always failed. It now runs from the owning repository.
+- **A failed setup never commits the user's checkout.** Turn-end commit and cleanup only touch a worktree the turn itself leased.
+
+### Added
+
+- `pool::git::{WorktreeOptions, WorktreeLifetime, WorktreeLease, WorktreeError, ensure_todo_worktree, remove_todo_worktree, delete_todo_branch, commit_worktree, merge_koi_branch_into}`.
+- `PoolStore::with_worktree_options` / `set_worktree_options`: custom root, `PerTurn` (default) or `PerTodo` lifetime, and `allow_fallback` (false blocks the todo instead of running in the project directory).
+- `coordinator::release_todo_worktree`, side table `todo_worktrees` (base ref, base sha, path), `TodoWorktree` model.
+- `merge_koi_branch_into` merges without switching the user's checkout.
+
+Defaults preserve the old behavior. See `docs/upgrade/pool-worktree-lifecycle-plan.md`.
 ## [0.8.73] - 2026-11-04
 
 ### Fixed

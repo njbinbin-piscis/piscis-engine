@@ -1316,6 +1316,21 @@ impl Database {
             let _ = self.conn.execute(col, []);
         }
 
+        // Where a todo's isolated worktree lives and what it was based on. A side table
+        // (not columns on koi_todos) so `KoiTodo` keeps its shape for every host.
+        let _ = self.conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS todo_worktrees (
+                todo_id TEXT PRIMARY KEY,
+                base_ref TEXT,
+                base_sha TEXT,
+                worktree_path TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+        ",
+        );
+
         // Chat Pool sessions and messages
         let _ = self.conn.execute_batch("
             CREATE TABLE IF NOT EXISTS pool_sessions (
@@ -4509,6 +4524,59 @@ impl Database {
         self.conn.execute(
             "UPDATE koi_todos SET git_branch = ?2, integration_status = CASE WHEN integration_status IN ('merged', 'conflict') THEN integration_status ELSE 'none' END, updated_at = ?3 WHERE id = ?1",
             params![id, branch, now],
+        )?;
+        Ok(())
+    }
+
+    /// Worktree facts recorded for a todo, if any.
+    pub fn get_todo_worktree(&self, todo_id: &str) -> Result<Option<piscis_core::models::TodoWorktree>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT todo_id, base_ref, base_sha, worktree_path FROM todo_worktrees WHERE todo_id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![todo_id], |r| {
+            Ok(piscis_core::models::TodoWorktree {
+                todo_id: r.get(0)?,
+                base_ref: r.get(1)?,
+                base_sha: r.get(2)?,
+                worktree_path: r.get(3)?,
+            })
+        })?;
+        Ok(rows.next().transpose()?)
+    }
+
+    /// Choose what a todo's branch starts from. Only affects a worktree not yet created.
+    pub fn set_todo_base_ref(&self, todo_id: &str, base_ref: Option<&str>) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO todo_worktrees (todo_id, base_ref, created_at, updated_at) VALUES (?1, ?2, ?3, ?3) \
+             ON CONFLICT(todo_id) DO UPDATE SET base_ref = ?2, updated_at = ?3",
+            params![todo_id, base_ref, now],
+        )?;
+        Ok(())
+    }
+
+    /// Record the worktree a todo is using. `base_sha` is kept from the first record.
+    pub fn record_todo_worktree(
+        &self,
+        todo_id: &str,
+        worktree_path: &str,
+        base_sha: Option<&str>,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO todo_worktrees (todo_id, base_sha, worktree_path, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4) \
+             ON CONFLICT(todo_id) DO UPDATE SET worktree_path = ?3, base_sha = COALESCE(todo_worktrees.base_sha, ?2), updated_at = ?4",
+            params![todo_id, base_sha, worktree_path, now],
+        )?;
+        Ok(())
+    }
+
+    /// Forget the worktree path (after it was removed). base facts stay for review diffs.
+    pub fn clear_todo_worktree_path(&self, todo_id: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "UPDATE todo_worktrees SET worktree_path = NULL, updated_at = ?2 WHERE todo_id = ?1",
+            params![todo_id, now],
         )?;
         Ok(())
     }
