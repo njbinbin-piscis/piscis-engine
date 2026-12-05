@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.8.87] - 2026-12-06
+
+### Added
+
+- **Attempt ledger.** New table `todo_attempts` (created on open, never altered) with one row per member run: member, session, branch, base commit, start and end, outcome (`completed`, `blocked`, `cancelled`, `timed_out`, `crashed`, `superseded`), summary, files modified, failure streak. Database methods `start_todo_attempt`, `open_todo_attempt`, `list_todo_attempts`, `set_attempt_report`, `end_todo_attempt`; model `TodoAttempt` in `piscis-core`.
+- **`complete_todo` takes `attempt_id` and `files_modified`** (`services::complete_todo_with`, `CompleteTodoOptions`; `complete_todo` is unchanged). The member prompt names the attempt. A completion naming an attempt that is no longer the open one is rejected and leaves the todo running; a missing `attempt_id` is accepted as before.
+- **Circuit breaker.** Three crashes or timeouts in a row (`CIRCUIT_BREAKER_FAILURES`) block the todo with a pool notice instead of retrying again. Any other outcome resets the streak; a member that finishes and reports a failure is not counted.
+- **`ask` action** on `pool_org` (`services::ask_todo`, `coordinator::answer_todo_question`). A member asks a question with optional choices; the todo is blocked and a `task_question` message is posted. Answering posts a `task_answer` message and resumes the member with the answer. Off unless the host sets `builtin_tool_enabled["pool_org_ask"] = true`.
+- `coordinator::resume_blocked_todo_with(.., input)`: resume a todo and hand the member extra input (review feedback, a message). `resume_blocked_todo` is unchanged.
+- **Stale-base guard.** `WorktreeOptions::stale_base_threshold` (default `None`): a turn is refused and the todo blocked when the project moved that many commits past the todo's base; below the threshold the member prompt lists the newest commit subjects. `git::commits_behind`.
+- `Database::latest_todo_message`.
+
+### Upgrade notes
+
+- `WorktreeOptions` gained a field. Hosts that build it with a struct literal add `..Default::default()`.
+- `PoolOrgTool` gained `ask_enabled` (only relevant to hosts that construct the tool themselves).
+- No new `PoolEvent` variant. The question and answer arrive as `MessageAppended` with `event_type` `task_question` / `task_answer`.
+- Older databases need no migration; an older engine opening a newer database ignores the new table.
 ## [0.8.86] - 2026-12-06
 
 ### Fixed
