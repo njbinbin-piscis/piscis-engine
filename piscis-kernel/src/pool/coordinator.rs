@@ -573,7 +573,7 @@ async fn maybe_setup_worktree(
     let dir = PathBuf::from(&project_dir);
     match git::ensure_todo_worktree(&dir, &koi.name, &todo.id, opts.resolved_root(&dir).as_deref(), base_ref.as_deref()) {
         Ok(lease) => TurnWorktree::Ready(lease),
-        Err(git::WorktreeError::NotARepo) => TurnWorktree::NotApplicable,
+        Err(git::WorktreeError::NotARepo | git::WorktreeError::NoCommits) => TurnWorktree::NotApplicable,
         Err(git::WorktreeError::Failed(m)) => TurnWorktree::Failed(m),
     }
 }

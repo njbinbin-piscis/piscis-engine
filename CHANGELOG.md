@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.8.86] - 2026-12-06
+
+### Fixed
+
+- A repository with no commit yet no longer blocks a todo when `allow_fallback` is false: `WorktreeError::NoCommits` is reported and the coordinator treats it like a non-repository (no isolation until the first commit).
+
+### Upgrade note
+
+- `MemorySaveExtras` (from the merged memory-tier work, tags v0.8.82) gained `tier`. Hosts that build it with a struct literal must add `..Default::default()`.
+
 ## [0.8.85] - 2026-12-06
 
 ### Added

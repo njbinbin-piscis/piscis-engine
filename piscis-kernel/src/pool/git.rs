@@ -302,6 +302,9 @@ pub fn default_worktree_options() -> WorktreeOptions {
 pub enum WorktreeError {
     /// The project directory is not a git repository; isolation does not apply.
     NotARepo,
+    /// The repository has no commit yet, so there is nothing to branch from. Isolation does not
+    /// apply until the first commit.
+    NoCommits,
     /// git refused. The message is git's own explanation.
     Failed(String),
 }
@@ -310,6 +313,7 @@ impl std::fmt::Display for WorktreeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             WorktreeError::NotARepo => write!(f, "project directory is not a git repository"),
+            WorktreeError::NoCommits => write!(f, "the repository has no commits yet"),
             WorktreeError::Failed(m) => write!(f, "{m}"),
         }
     }
@@ -425,6 +429,9 @@ pub fn ensure_todo_worktree(
     if !project_dir.join(".git").exists() {
         return Err(WorktreeError::NotARepo);
     }
+    if base_ref.is_none() && git_text(project_dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_err() {
+        return Err(WorktreeError::NoCommits);
+    }
     let branch = koi_branch_name(koi_name, todo_id);
     let root_dir = root
         .map(Path::to_path_buf)
@@ -526,7 +533,7 @@ pub fn setup_worktree(
 ) -> Option<std::path::PathBuf> {
     match ensure_todo_worktree(project_dir, koi_name, todo_id, None, None) {
         Ok(lease) => Some(lease.path),
-        Err(WorktreeError::NotARepo) => None,
+        Err(WorktreeError::NotARepo | WorktreeError::NoCommits) => None,
         Err(e) => {
             tracing::warn!(target: "pool::git", "failed to create worktree: {e}");
             None
@@ -953,6 +960,19 @@ mod tests {
         let proj = std::path::Path::new("/p/proj");
         assert_eq!(opts.resolved_root(proj), Some(proj.join(".agentz/worktrees")));
         assert_eq!(super::WorktreeOptions::default().resolved_root(proj), None);
+    }
+
+    #[test]
+    fn repo_without_commits_is_not_applicable() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        git(tmp.path(), &["init", "-q"]);
+        assert_eq!(
+            ensure_todo_worktree(tmp.path(), "Coder", "12121212", None, None).unwrap_err(),
+            WorktreeError::NoCommits
+        );
     }
 
     #[test]
