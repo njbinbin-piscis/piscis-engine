@@ -264,6 +264,39 @@ impl Default for WorktreeOptions {
     }
 }
 
+impl WorktreeOptions {
+    /// `root` made absolute for one project: a relative root is joined to `project_dir`
+    /// (so one process-wide setting like `.agentz/worktrees` works for every project).
+    pub fn resolved_root(&self, project_dir: &Path) -> Option<std::path::PathBuf> {
+        self.root.as_ref().map(|r| {
+            if r.is_absolute() {
+                r.clone()
+            } else {
+                project_dir.join(r)
+            }
+        })
+    }
+}
+
+static DEFAULT_OPTIONS: std::sync::RwLock<Option<WorktreeOptions>> = std::sync::RwLock::new(None);
+
+/// Process-wide options adopted by every [`super::store::PoolStore`] created afterwards.
+/// Hosts that build stores in several places (tool registration, patrol, services) call this
+/// once at start-up instead of threading options through each constructor.
+pub fn set_default_worktree_options(options: WorktreeOptions) {
+    if let Ok(mut w) = DEFAULT_OPTIONS.write() {
+        *w = Some(options);
+    }
+}
+
+/// The options set by [`set_default_worktree_options`], or the built-in defaults.
+pub fn default_worktree_options() -> WorktreeOptions {
+    DEFAULT_OPTIONS
+        .read()
+        .ok()
+        .and_then(|w| w.clone())
+        .unwrap_or_default()
+}
 /// Why a todo worktree could not be provided.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorktreeError {
@@ -909,6 +942,17 @@ mod tests {
         assert_eq!(lease.base_sha.as_deref(), Some(release.as_str()));
         let bad = ensure_todo_worktree(&proj, "Coder", "77778888", Some(&root), Some("no-such-ref"));
         assert!(matches!(bad, Err(WorktreeError::Failed(_))));
+    }
+
+    #[test]
+    fn relative_root_is_resolved_against_the_project() {
+        let opts = super::WorktreeOptions {
+            root: Some(std::path::PathBuf::from(".agentz/worktrees")),
+            ..Default::default()
+        };
+        let proj = std::path::Path::new("/p/proj");
+        assert_eq!(opts.resolved_root(proj), Some(proj.join(".agentz/worktrees")));
+        assert_eq!(super::WorktreeOptions::default().resolved_root(proj), None);
     }
 
     #[test]

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.85] - 2026-12-06
+
+### Added
+
+- `pool::git::set_default_worktree_options` / `default_worktree_options`: process-wide options adopted by every `PoolStore` created afterwards, so hosts that build stores in several places (patrol, tool registration, services) configure worktrees once.
+- `WorktreeOptions::resolved_root`: a relative `root` is joined to the project directory.
+
 ## [0.8.84] - 2026-12-06
 
 ### Fixed

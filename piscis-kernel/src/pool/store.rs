@@ -24,7 +24,7 @@ impl PoolStore {
     pub fn new(db: Arc<Mutex<Database>>) -> Self {
         Self {
             db,
-            worktree: Arc::new(RwLock::new(WorktreeOptions::default())),
+            worktree: Arc::new(RwLock::new(super::git::default_worktree_options())),
         }
     }
 
