@@ -1,10 +1,10 @@
 # Pool worktree lifecycle and attempt ledger: change plan and upgrade guide
 
-Status: step 1 (worktree lifecycle) IMPLEMENTED in v0.8.81. Steps 2 and 3 (attempt ledger, setup hooks) are still planned. Design deviations: the per-todo base ref lives in a new side table `todo_worktrees` (KoiTodo is built by struct literal in hosts, so it was not changed), and the options are held by `PoolStore` (`with_worktree_options`) instead of a new parameter, so `execute_todo_turn` keeps its signature.
+Status: step 1 (worktree lifecycle) IMPLEMENTED in v0.8.84. Steps 2 and 3 (attempt ledger, setup hooks) are still planned. Design deviations: the per-todo base ref lives in a new side table `todo_worktrees` (KoiTodo is built by struct literal in hosts, so it was not changed), and the options are held by `PoolStore` (`with_worktree_options`) instead of a new parameter, so `execute_todo_turn` keeps its signature.
 assessment that has to be accepted before any `piscis-kernel` change is made. When the work lands,
 replace "planned" with the real tag and add measured results.
 
-Requested by: AgentZ (BotZ). Target release: `v0.8.81` (additive, opt-in, see "Compatibility rules").
+Requested by: AgentZ (BotZ). Target release: `v0.8.84` (additive, opt-in, see "Compatibility rules").
 
 ## Why the engine has to change
 
@@ -86,7 +86,7 @@ other hosts have NOT been compiled against the change. Their owners must run the
 3. Add tests for: branch reuse on a second turn; worktree kept across turns under `PerTodo`;
    fallback off produces a blocked todo with a reason; stale `attempt_id` rejected and missing
    `attempt_id` accepted; migration on a database created by the previous tag.
-4. Update `CHANGELOG.md`, replace this plan's status line, tag `v0.8.81`.
+4. Update `CHANGELOG.md`, replace this plan's status line, tag `v0.8.84`.
 5. Sync the same change into `AgentZ/vendor/piscis-engine`, record it in `AGENTZ-BASELINE.md`,
    bump the AgentZ pin.
 

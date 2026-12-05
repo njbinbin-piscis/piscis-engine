@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.8.81] - 2026-12-06
+## [0.8.84] - 2026-12-06
 
 ### Fixed
 
@@ -15,7 +15,7 @@
 - `coordinator::release_todo_worktree`, side table `todo_worktrees` (base ref, base sha, path), `TodoWorktree` model.
 - `merge_koi_branch_into` merges without switching the user's checkout.
 
-Defaults preserve the old behavior. See `docs/upgrade/pool-worktree-lifecycle-plan.md`.
+This release also carries the earlier unreleased ix/p0-collab-audit line (tags v0.8.81 to v0.8.83 on that branch: P0 collaboration audit fixes, memory tier schema, project-dir cleanup fix), merged in here. Defaults preserve the old behavior. See `docs/upgrade/pool-worktree-lifecycle-plan.md`.
 ## [0.8.73] - 2026-11-04
 
 ### Fixed
